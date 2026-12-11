@@ -1,16 +1,15 @@
 from langchain_core.prompts import ChatPromptTemplate
 
+
 # For logging a new expense from chat or receipt text
 expense_parser_prompt = ChatPromptTemplate.from_messages([
     (
         "system",
         "You extract expense details from user messages. "
-        "Return valid JSON with keys: date (YYYY-MM-DD), category, amount (number in INR), and item."
+        "Today's date is {current_date}. Resolve relative dates like 'yesterday' to YYYY-MM-DD.\n"
+        "{format_instructions}"
     ),
-    (
-        "human",
-        "Today's date is {current_date}. User input: {user_input}"
-    ),
+    ("human", "{user_input}"),
 ])
 
 # For answering spending questions and giving savings advice
