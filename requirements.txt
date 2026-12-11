@@ -1,0 +1,8 @@
+streamlit
+python-dotenv
+langchain-core
+langchain-groq
+pydantic
+pypdf
+pypdfium2
+pillow
