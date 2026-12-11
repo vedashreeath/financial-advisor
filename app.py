@@ -172,6 +172,7 @@ def get_vision_llm() -> ChatGroq | None:
     return ChatGroq(
         model="qwen/qwen3.8-27b",
         temperature=0.1,
+        max_tokens=512,
         api_key=api_key,
     )
 
