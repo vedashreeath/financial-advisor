@@ -24,6 +24,44 @@ class ParsedExpense(BaseModel):
     amount: float = Field(gt=0, description="Amount spent in INR")
     item: str = Field(description="Short name or description of the item or bill")
 
+class ExpenseUpdate(BaseModel):
+    target_item: str = Field(description="Name or keyword of the existing expense to update, e.g. 'momo'")
+    new_expense_date: str | None = Field(default=None, description="Updated date in YYYY-MM-DD format, or null if unchanged")
+    new_category: str | None = Field(default=None, description="Updated category, or null if unchanged")
+    new_amount: float | None = Field(default=None, description="Updated amount in INR, or null if unchanged")
+
+
+def update_latest_expense(upd: ExpenseUpdate) -> tuple[int, str, str, float, str] | None:
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            """
+            SELECT id, expense_date, category, amount, item
+            FROM expenses
+            WHERE LOWER(item) LIKE ?
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (f"%{upd.target_item.strip().lower()}%",),
+        ).fetchone()
+        if not row:
+            return None
+
+        row_id, old_date, old_cat, old_amt, old_item = row
+        final_date = upd.new_expense_date or old_date
+        final_cat = upd.new_category.strip().title() if upd.new_category else old_cat
+        final_amt = float(upd.new_amount) if upd.new_amount is not None else old_amt
+
+        conn.execute(
+            """
+            UPDATE expenses
+            SET expense_date = ?, category = ?, amount = ?
+            WHERE id = ?
+            """,
+            (final_date, final_cat, final_amt, row_id),
+        )
+        conn.commit()
+        return (row_id, final_date, final_cat, final_amt, old_item)
+
 
 def init_db() -> None:
     with sqlite3.connect(DB_PATH) as conn:
@@ -148,16 +186,21 @@ def ask_savings_coach(llm: ChatGroq, question: str, rows: list[tuple[str, str, f
     return result.content
 
 
-def classify_intent(llm: ChatGroq, message: str) -> Literal["log_expense", "ask_coach"]:
-    # Lightweight routing so logging phrases save to SQLite and questions go to the coach
+def classify_intent(llm: ChatGroq, message: str) -> Literal["log_expense", "update_expense", "ask_coach"]:
     routing_prompt = (
-        "Classify the user's message as either 'log_expense' (if they are reporting/adding a purchase, bill, or payment) "
-        "or 'ask_coach' (if they are asking questions, totals, comparisons, or savings advice). "
-        "Reply with ONLY one word: log_expense or ask_coach.\n\n"
+        "Classify the user's message as one of:\n"
+        "- 'log_expense': adding a new purchase, bill, or payment\n"
+        "- 'update_expense': editing/changing/fixing an already logged item (e.g., changing its date, price, or category)\n"
+        "- 'ask_coach': asking questions, totals, breakdowns, or savings advice\n"
+        "Reply with ONLY one label: log_expense, update_expense, or ask_coach.\n\n"
         f"Message: {message}"
     )
     verdict = llm.invoke(routing_prompt).content.strip().lower()
-    return "log_expense" if "log_expense" in verdict else "ask_coach"
+    if "update_expense" in verdict:
+        return "update_expense"
+    if "log_expense" in verdict:
+        return "log_expense"
+    return "ask_coach"
 
 
 def main() -> None:
@@ -269,6 +312,24 @@ def main() -> None:
     # Refresh sidebar totals immediately after logging a new expense
     if intent == "log_expense":
         st.rerun()
+    elif intent == "update_expense":
+    upd_parser = PydanticOutputParser(pydantic_object=ExpenseUpdate)
+    upd_prompt = (
+        f"Today's date is {date.today().isoformat()}. "
+        "Extract what existing item the user wants to update and which fields changed.\n"
+        f"{upd_parser.get_format_instructions()}\n\n"
+        f"User request: {user_prompt}"
+    )
+    parsed_upd = upd_parser.parse(llm.invoke(upd_prompt).content)
+    updated = update_latest_expense(parsed_upd)
+    if updated:
+        _, new_date, new_cat, new_amt, item_name = updated
+        reply_text = (
+            f"✅ Updated **{item_name}** ({new_cat}): "
+            f"**₹{new_amt:,.2f}** on **{new_date}**."
+        )
+    else:
+        reply_text = f"⚠️ Couldn't find a logged expense matching **{parsed_upd.target_item}**."
 
 
 if __name__ == "__main__":
