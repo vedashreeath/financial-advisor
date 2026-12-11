@@ -24,11 +24,40 @@ class ParsedExpense(BaseModel):
     amount: float = Field(gt=0, description="Amount spent in INR")
     item: str = Field(description="Short name or description of the item or bill")
 
+
 class ExpenseUpdate(BaseModel):
     target_item: str = Field(description="Name or keyword of the existing expense to update, e.g. 'momo'")
     new_expense_date: str | None = Field(default=None, description="Updated date in YYYY-MM-DD format, or null if unchanged")
     new_category: str | None = Field(default=None, description="Updated category, or null if unchanged")
     new_amount: float | None = Field(default=None, description="Updated amount in INR, or null if unchanged")
+
+
+def init_db() -> None:
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS expenses (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                expense_date TEXT NOT NULL,
+                category TEXT NOT NULL,
+                amount REAL NOT NULL,
+                item TEXT NOT NULL
+            )
+            """
+        )
+        conn.commit()
+
+
+def add_expense(expense: ParsedExpense) -> None:
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            INSERT INTO expenses (expense_date, category, amount, item)
+            VALUES (?, ?, ?, ?)
+            """,
+            (expense.expense_date, expense.category.strip().title(), float(expense.amount), expense.item.strip()),
+        )
+        conn.commit()
 
 
 def update_latest_expense(upd: ExpenseUpdate) -> tuple[int, str, str, float, str] | None:
@@ -61,34 +90,6 @@ def update_latest_expense(upd: ExpenseUpdate) -> tuple[int, str, str, float, str
         )
         conn.commit()
         return (row_id, final_date, final_cat, final_amt, old_item)
-
-
-def init_db() -> None:
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS expenses (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                expense_date TEXT NOT NULL,
-                category TEXT NOT NULL,
-                amount REAL NOT NULL,
-                item TEXT NOT NULL
-            )
-            """
-        )
-        conn.commit()
-
-
-def add_expense(expense: ParsedExpense) -> None:
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            """
-            INSERT INTO expenses (expense_date, category, amount, item)
-            VALUES (?, ?, ?, ?)
-            """,
-            (expense.expense_date, expense.category.strip().title(), float(expense.amount), expense.item.strip()),
-        )
-        conn.commit()
 
 
 def get_30d_rows() -> list[tuple[str, str, float, str]]:
@@ -136,7 +137,7 @@ def _get_groq_api_key() -> str | None:
         except Exception:
             api_key = ""
     if not api_key:
-        st.error("Missing `GROQ_API_KEY`. Add it to your `.env` file.")
+        st.error("Missing `GROQ_API_KEY`. Add it to your `.env` file or Streamlit Secrets.")
         return None
     return api_key
 
@@ -209,7 +210,6 @@ def main() -> None:
 
     st.title("🧾 AI Bill Tracker & Money-Saving Coach")
 
-    # Sidebar: 30-day snapshot & manual/receipt section placeholder
     rows_30d = get_30d_rows()
     total_30d, by_cat_30d = build_spending_summary(rows_30d)
 
@@ -273,6 +273,8 @@ def main() -> None:
     if llm is None:
         return
 
+    intent: Literal["log_expense", "update_expense", "ask_coach"] = "ask_coach"
+
     with st.chat_message("assistant"):
         with st.spinner("Working on it..."):
             try:
@@ -300,6 +302,24 @@ def main() -> None:
                         "Your updated 30‑day spend totals are now:\n\n"
                         + "\n".join(table_lines)
                     )
+                elif intent == "update_expense":
+                    upd_parser = PydanticOutputParser(pydantic_object=ExpenseUpdate)
+                    upd_prompt = (
+                        f"Today's date is {date.today().isoformat()}. "
+                        "Extract what existing item the user wants to update and which fields changed.\n"
+                        f"{upd_parser.get_format_instructions()}\n\n"
+                        f"User request: {user_prompt}"
+                    )
+                    parsed_upd = upd_parser.parse(llm.invoke(upd_prompt).content)
+                    updated = update_latest_expense(parsed_upd)
+                    if updated:
+                        _, new_date, new_cat, new_amt, item_name = updated
+                        reply_text = (
+                            f"✅ Updated **{item_name}** ({new_cat}): "
+                            f"**₹{new_amt:,.2f}** on **{new_date}**."
+                        )
+                    else:
+                        reply_text = f"⚠️ Couldn't find a logged expense matching **{parsed_upd.target_item}**."
                 else:
                     reply_text = ask_savings_coach(llm, user_prompt, rows_30d)
 
@@ -309,27 +329,9 @@ def main() -> None:
         st.markdown(reply_text)
         st.session_state.messages.append({"role": "assistant", "content": reply_text})
 
-    # Refresh sidebar totals immediately after logging a new expense
-    if intent == "log_expense":
+    # Refresh sidebar totals immediately after logging or updating an expense
+    if intent in ("log_expense", "update_expense"):
         st.rerun()
-    elif intent == "update_expense":
-    upd_parser = PydanticOutputParser(pydantic_object=ExpenseUpdate)
-    upd_prompt = (
-        f"Today's date is {date.today().isoformat()}. "
-        "Extract what existing item the user wants to update and which fields changed.\n"
-        f"{upd_parser.get_format_instructions()}\n\n"
-        f"User request: {user_prompt}"
-    )
-    parsed_upd = upd_parser.parse(llm.invoke(upd_prompt).content)
-    updated = update_latest_expense(parsed_upd)
-    if updated:
-        _, new_date, new_cat, new_amt, item_name = updated
-        reply_text = (
-            f"✅ Updated **{item_name}** ({new_cat}): "
-            f"**₹{new_amt:,.2f}** on **{new_date}**."
-        )
-    else:
-        reply_text = f"⚠️ Couldn't find a logged expense matching **{parsed_upd.target_item}**."
 
 
 if __name__ == "__main__":
